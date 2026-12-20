@@ -132,33 +132,35 @@ async function waitForInvoiceLinks(portal, timeoutMs = 45000) {
   return [];
 }
 
+// 新UIでは請求一覧が「概要」ではなく左メニューの「履歴」ページにある。
+const HISTORY_NAV = /^(履歴|History|Invoice history|Invoices|請求履歴|請求書)$/i;
+
 // Stripeポータル/請求書ページから invoice / receipt のPDFをDL。保存できたパスの配列を返す。
 async function downloadFromStripe(context, portal) {
   log('waiting for Stripe portal invoice list…');
-  let invoiceHrefs = await waitForInvoiceLinks(portal);
+  // 旧UI: ポータル直下に請求一覧がある。まず短く待って確認する。
+  let invoiceHrefs = await waitForInvoiceLinks(portal, 8000);
+
+  if (invoiceHrefs.length === 0) {
+    // 新UI: 「概要」→ 左メニューの「履歴」に請求一覧がある。
+    const nav = portal.getByRole('link', { name: HISTORY_NAV });
+    if ((await nav.count().catch(() => 0)) > 0) {
+      log('invoice list not on overview; opening "履歴" (history) page');
+      await nav.first().click().catch((e) => log('履歴リンクのクリックに失敗:', e.message));
+      await portal.waitForLoadState('domcontentloaded').catch(() => {});
+      invoiceHrefs = await waitForInvoiceLinks(portal);
+    } else {
+      log('履歴ページへのリンクが見つかりません（UI変更の可能性）');
+      invoiceHrefs = await waitForInvoiceLinks(portal);
+    }
+  }
   await snap(portal, 'stripe-portal');
 
   log(`found ${invoiceHrefs.length} candidate invoice link(s)`);
   const saved = [];
+  if (invoiceHrefs.length === 0) return saved;
 
-  if (invoiceHrefs.length === 0) {
-    // リンクで取れない場合は、行クリックで詳細へ入る方式を試す
-    log('no direct invoice links; trying to click rows');
-    const rows = portal.locator('tr, [role="row"], a').filter({ hasText: /\$|¥|JPY|USD|Paid|支払/ });
-    const rowCount = Math.min(await rows.count().catch(() => 0), MAX_INVOICES);
-    for (let i = 0; i < rowCount; i++) {
-      const [popup] = await Promise.all([
-        context.waitForEvent('page', { timeout: 8000 }).catch(() => null),
-        rows.nth(i).click().catch(() => null),
-      ]);
-      const detail = popup || portal;
-      await detail.waitForLoadState('domcontentloaded').catch(() => {});
-      saved.push(...(await downloadOnInvoicePage(detail)));
-      if (popup) await popup.close().catch(() => {});
-    }
-    return saved;
-  }
-
+  // 履歴は新しい順なので、先頭が最新の請求書。
   const targets = invoiceHrefs.slice(0, MAX_INVOICES);
   for (const href of targets) {
     log(`open invoice page: ${href}`);
